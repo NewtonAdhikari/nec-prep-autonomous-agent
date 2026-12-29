@@ -1,0 +1,145 @@
+name: NEC PREP - Hybrid social publishing
+
+on:
+  schedule:
+    # Kathmandu (UTC+05:45): 08:00, 11:00, 14:00, 17:00, 20:00
+    - cron: "15 2,5,8,11,14 * * *"
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "Which daily post to publish (1-5)"
+        required: true
+        default: "1"
+        type: choice
+        options: ["1", "2", "3", "4", "5"]
+      date:
+        description: "Kathmandu date YYYY-MM-DD (optional)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: nec-prep-daily-publisher
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      post_date: ${{ steps.slot.outputs.date }}
+      post_slot: ${{ steps.slot.outputs.slot }}
+      media_url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Resolve Kathmandu date and post slot
+        id: slot
+        shell: bash
+        env:
+          INPUT_DATE: ${{ inputs.date }}
+          INPUT_SLOT: ${{ inputs.slot }}
+        run: |
+          if [ -n "$INPUT_DATE" ]; then
+            [[ "$INPUT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "Invalid date; expected YYYY-MM-DD"; exit 1; }
+            echo "date=$INPUT_DATE" >> "$GITHUB_OUTPUT"
+          else
+            echo "date=$(TZ=Asia/Kathmandu date +%F)" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$INPUT_SLOT" ]; then
+            SLOT="$INPUT_SLOT"
+          else
+            HOUR=$(TZ=Asia/Kathmandu date +%H)
+            case "$HOUR" in
+              08) SLOT=1;; 11) SLOT=2;; 14) SLOT=3;; 17) SLOT=4;; 20) SLOT=5;;
+              *) echo "Unexpected scheduled hour: $HOUR"; exit 1;;
+            esac
+          fi
+          [[ "$SLOT" =~ ^[1-5]$ ]] || { echo "Invalid slot"; exit 1; }
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+      - name: Generate today's five image posts
+        env:
+          POST_DATE: ${{ steps.slot.outputs.date }}
+        run: npm run generate
+      - uses: actions/configure-pages@v5
+      - name: Upload media site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - name: Deploy media site
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Add content preview to workflow summary
+        env:
+          POST_SLOT: ${{ steps.slot.outputs.slot }}
+          MEDIA_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          node --input-type=module <<'NODE' >> "$GITHUB_STEP_SUMMARY"
+          import fs from 'node:fs';
+          const m=JSON.parse(fs.readFileSync('public/daily-manifest.json','utf8'));
+          const p=m.posts.find(x=>x.id===Number(process.env.POST_SLOT));
+          const base=process.env.MEDIA_URL.replace(/\/$/,'');
+          console.log(`## NEC PREP post preview — slot ${p.id}`);
+          console.log(`**Approval:** ${p.approval === 'required' ? 'Manual approval required' : 'Automatic publishing'}`);
+          console.log(`**Title:** ${p.title}`);
+          console.log(`**Caption:**\n\n${p.caption}`);
+          console.log(`**Media:** ${base}/${p.image}`);
+          NODE
+
+  publish:
+    needs: prepare
+    runs-on: ubuntu-latest
+    # Slots 2, 4 and 5 are promotional and wait for a reviewer in this environment.
+    # Slots 1 and 3 publish automatically.
+    environment:
+      name: ${{ contains(fromJSON('["2","4","5"]'), needs.prepare.outputs.post_slot) && 'meta-content-approval' || 'github-pages' }}
+      url: ${{ needs.prepare.outputs.media_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Download generated media manifest and assets
+        env:
+          MEDIA_URL: ${{ needs.prepare.outputs.media_url }}
+          POST_DATE: ${{ needs.prepare.outputs.post_date }}
+        run: |
+          mkdir -p public
+          MEDIA_URL="${MEDIA_URL%/}"
+          curl --fail --silent --show-error "$MEDIA_URL/daily-manifest.json" -o public/daily-manifest.json
+          node -e 'const fs=require("fs");const m=JSON.parse(fs.readFileSync("public/daily-manifest.json"));if(m.date!==process.env.POST_DATE)process.exit(1);for(const p of m.posts){for(const k of ["image"]){if(p[k])fs.mkdirSync("public/"+p[k].split("/").slice(0,-1).join("/"),{recursive:true});}}'
+          node -e 'const fs=require("fs");const m=JSON.parse(fs.readFileSync("public/daily-manifest.json"));const u=process.env.MEDIA_URL.replace(/\/$/,"");for(const p of m.posts){for(const k of ["image"]){if(p[k]){const f="public/"+p[k];fs.mkdirSync(require("path").dirname(f),{recursive:true});require("child_process").execFileSync("curl",["--fail","--silent","--show-error",u+"/"+p[k],"-o",f]);}}}}'
+      - name: Publish selected post to Facebook and Instagram
+        env:
+          POST_DATE: ${{ needs.prepare.outputs.post_date }}
+          POST_SLOT: ${{ needs.prepare.outputs.post_slot }}
+          PUBLIC_MEDIA_BASE_URL: ${{ needs.prepare.outputs.media_url }}
+          FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
+          INSTAGRAM_USER_ID: ${{ secrets.INSTAGRAM_USER_ID }}
+          META_PAGE_ACCESS_TOKEN: ${{ secrets.META_PAGE_ACCESS_TOKEN }}
+          META_GRAPH_VERSION: ${{ vars.META_GRAPH_VERSION }}
+          APPROVAL_GATE_PASSED: "true"
+        run: npm run publish
+      - name: Persist publication ledger
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/published.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: record NEC PREP social publications"
+            git push
+          fi
